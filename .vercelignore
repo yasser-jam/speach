@@ -1,0 +1,6 @@
+data/
+test/
+test-results/
+.env
+.env.*
+node_modules/

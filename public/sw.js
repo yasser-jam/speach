@@ -1,4 +1,4 @@
-const CACHE = 'speacah-display-v3';
+const CACHE = 'speacah-display-v4';
 const ASSETS = [
   '/display', '/app.js', '/ui.js', '/display.js', '/content.js', '/app.css',
   '/assets/mark.svg', '/assets/lobby-art.webp',

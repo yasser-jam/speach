@@ -105,7 +105,50 @@ export async function api(path, payload) {
   return data;
 }
 
+function pollStates(role, { update, connection, unauthorized }) {
+  let stopped = false;
+  let timer;
+  let online;
+
+  function setOnline(value) {
+    if (online === value) return;
+    online = value;
+    connection?.(value);
+  }
+
+  async function poll() {
+    let delay = 3000;
+    try {
+      const state = await api('state?role=' + role);
+      if (stopped) return;
+      setOnline(true);
+      update(state);
+      delay = document.hidden ? 6000 : ['LOBBY', 'END'].includes(state.stage) ? 2500 : 1500;
+    } catch (error) {
+      if (stopped) return;
+      setOnline(false);
+      if (error.status === 401 && unauthorized) {
+        stop();
+        unauthorized(error.message);
+      }
+    } finally {
+      if (!stopped) timer = setTimeout(poll, delay);
+    }
+  }
+
+  function stop() {
+    stopped = true;
+    clearTimeout(timer);
+  }
+
+  poll();
+  return stop;
+}
+
 export function subscribe(role, { update, connection, unauthorized }) {
+  if (document.documentElement.dataset.transport === 'poll') {
+    return pollStates(role, { update, connection, unauthorized });
+  }
   let stream;
   let retry;
   let watchdog;

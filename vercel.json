@@ -1,0 +1,6 @@
+{
+  "regions": ["fra1"],
+  "functions": {
+    "server.js": { "includeFiles": "public/**" }
+  }
+}

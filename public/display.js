@@ -172,7 +172,8 @@ const pages = {
 export function mountDisplay(stage, connection) {
   let link = location.origin + '/join';
   let live;
-  let connected = !new URLSearchParams(location.search).has('demo');
+  const standby = 'standby' in document.documentElement.dataset;
+  let connected = !standby && !new URLSearchParams(location.search).has('demo');
   let offline = connected ? null : { index: 0, settings: defaultSettings };
   let key;
   const initial = { stage: 'LOBBY', mode: 'live', participants: 0, counts: {}, results: {}, settings: defaultSettings };
@@ -202,7 +203,7 @@ export function mountDisplay(stage, connection) {
       connection.innerHTML = `<div class="notice demo-toolbar"><span>${icon('lab')} بيانات محاكاة · التحكم على هذه الشاشة</span><div>
         <button class="button subtle" data-demo="-1" ${offline.index === 0 ? 'disabled' : ''}>السابق</button>
         <button class="button primary" data-demo="1" ${offline.index === stages.length - 1 ? 'disabled' : ''}>التالي</button>
-        <button class="button subtle" data-demo="exit">العرض المباشر</button>
+        ${standby ? '' : '<button class="button subtle" data-demo="exit">العرض المباشر</button>'}
       </div></div>`;
     } else if (!connected) {
       connection.innerHTML = alertBox('انقطع الاتصال بالخادم. جارٍ إعادة الاتصال.', '<button class="button subtle" data-demo="enter">تشغيل العرض الاحتياطي</button>');

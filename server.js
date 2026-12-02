@@ -6,6 +6,7 @@ import { fileURLToPath } from 'node:url';
 import QRCode from 'qrcode-terminal/vendor/QRCode/index.js';
 import QRCorrection from 'qrcode-terminal/vendor/QRCode/QRErrorCorrectLevel.js';
 import { createSession, SessionError } from './lib/session.js';
+import { createHostedStore } from './lib/hosted-session.js';
 import { defaultSettings } from './public/content.js';
 
 const root = fileURLToPath(new URL('.', import.meta.url));
@@ -77,10 +78,11 @@ function same(a, b) {
 
 const passwordDigest = value => createHash('sha256').update(value, 'utf8').digest('hex');
 
-export function createApp({ password, publicBaseUrl, dataFile, settings = defaultSettings }) {
+export function createApp({ password, publicBaseUrl, dataFile, hosted, settings = defaultSettings }) {
   const publicOrigin = configuredOrigin(publicBaseUrl);
-  const adminDigest = passwordDigest(password);
-  const session = createSession(dataFile, settings);
+  const adminDigest = password ? passwordDigest(password) : null;
+  const session = hosted || createSession(dataFile, settings);
+  const liveReady = !hosted || (hosted.available && Boolean(adminDigest));
   const streams = new Set();
   const guests = new Map();
   const qrCache = new Map();
@@ -99,6 +101,7 @@ export function createApp({ password, publicBaseUrl, dataFile, settings = defaul
   }
 
   function signedCookie(req, kind) {
+    if (!session.secret) return null;
     const token = (req.headers.cookie || '').split(/;\s*/).find(pair => pair.startsWith(kind + '='))?.slice(kind.length + 1);
     if (!token || token.length > 200) return null;
     const separator = token.lastIndexOf('.');
@@ -108,6 +111,7 @@ export function createApp({ password, publicBaseUrl, dataFile, settings = defaul
   }
 
   function admin(req) {
+    if (!adminDigest) return null;
     const token = signedCookie(req, adminCookie);
     if (!token || blockedAdminTokens.has(token)) return null;
     const [expires, , stamp] = token.split(':');
@@ -116,7 +120,7 @@ export function createApp({ password, publicBaseUrl, dataFile, settings = defaul
   }
 
   function setCookie(req, res, name, value, maxAge) {
-    const secure = publicOrigin?.startsWith('https:') || req.socket.encrypted;
+    const secure = hosted || publicOrigin?.startsWith('https:') || req.socket.encrypted;
     const path = name === adminCookie ? '/api' : '/';
     res.setHeader('Set-Cookie', name + '=' + (value ? value + '.' + sign(name, value) : '') +
       '; Path=' + path + '; Max-Age=' + maxAge + '; SameSite=Lax; HttpOnly' + (secure ? '; Secure' : ''));
@@ -128,7 +132,7 @@ export function createApp({ password, publicBaseUrl, dataFile, settings = defaul
     if (!/^(?:[\w.-]+|\[[0-9a-f:]+\])(?::\d{1,5})?$/i.test(host) || host.length > 200) {
       throw new SessionError(400, 'عنوان الخادم غير صالح.');
     }
-    return new URL((req.socket.encrypted ? 'https://' : 'http://') + host).origin;
+    return new URL((hosted || req.socket.encrypted ? 'https://' : 'http://') + host).origin;
   }
 
   function assertOrigin(req) {
@@ -137,7 +141,12 @@ export function createApp({ password, publicBaseUrl, dataFile, settings = defaul
     }
   }
 
+  function requireLive() {
+    if (!liveReady) throw new SessionError(503, 'لم تُهيّأ خدمة الجلسة المباشرة بعد. يمكنك تشغيل العرض الاحتياطي.');
+  }
+
   function stateFor(participant) {
+    if (hosted) return hosted.snapshot(participant);
     return { ...session.snapshot({ connected: guests.size, participant }), instance, sequence: ++sequence };
   }
 
@@ -191,7 +200,7 @@ export function createApp({ password, publicBaseUrl, dataFile, settings = defaul
     else sendState(stream, stateFor());
   }
 
-  const heartbeat = setInterval(() => {
+  const heartbeat = hosted ? null : setInterval(() => {
     for (const stream of streams) {
       if (stream.role === 'admin' && !admin(stream.req)) {
         stream.res.write('event: auth\ndata: {}\n\n');
@@ -204,7 +213,7 @@ export function createApp({ password, publicBaseUrl, dataFile, settings = defaul
     for (const [ip, record] of loginAttempts) if (now >= record.until) loginAttempts.delete(ip);
     for (const [token, expiry] of blockedAdminTokens) if (now >= expiry) blockedAdminTokens.delete(token);
   }, 8_000);
-  heartbeat.unref();
+  heartbeat?.unref();
 
   const server = createServer(async (req, res) => {
     for (const [name, value] of Object.entries(hardHeaders)) res.setHeader(name, value);
@@ -213,12 +222,27 @@ export function createApp({ password, publicBaseUrl, dataFile, settings = defaul
       const path = url.pathname.length > 1 ? url.pathname.replace(/\/$/, '') : '/';
       const role = url.searchParams.get('role');
       const method = req.method;
-      if (method === 'GET' && path === '/healthz') return json(res, 200, { ok: true });
+      if (method === 'GET' && path === '/healthz') {
+        requireLive();
+        if (hosted) await hosted.snapshot();
+        return json(res, 200, { ok: true });
+      }
+
+      if (path === '/favicon.ico' && (method === 'GET' || method === 'HEAD')) {
+        res.writeHead(308, { Location: '/assets/mark.svg' });
+        return res.end();
+      }
 
       if ((method === 'GET' || method === 'HEAD') && paths.has(path)) {
-        if (method === 'GET' && path === '/join' && !signedCookie(req, guestCookie)) setCookie(req, res, guestCookie, randomUUID(), guestLifetime);
+        if (method === 'GET' && path === '/join' && session.secret && !signedCookie(req, guestCookie)) {
+          setCookie(req, res, guestCookie, randomUUID(), guestLifetime);
+        }
         const file = paths.get(path);
-        const content = readFileSync(resolve(root, 'public', file));
+        let content = readFileSync(resolve(root, 'public', file));
+        if (hosted && file === 'index.html') {
+          const attributes = liveReady ? 'data-transport="poll"' : 'data-transport="poll" data-standby';
+          content = Buffer.from(content.toString().replace('<html ', '<html ' + attributes + ' '));
+        }
         res.writeHead(200, {
           'Content-Type': types[extname(file)],
           'Content-Length': content.length,
@@ -243,48 +267,59 @@ export function createApp({ password, publicBaseUrl, dataFile, settings = defaul
 
       if (method === 'GET' && (path === '/api/events' || path === '/api/state')) {
         if (!['admin', 'join', 'display'].includes(role)) throw new SessionError(400, 'واجهة غير معروفة.');
-        if (role === 'admin' && !admin(req)) throw new SessionError(401, 'سجّل الدخول للمتابعة.');
+        requireLive();
+        if (role === 'admin') {
+          const token = admin(req);
+          if (!token || (hosted && await hosted.isRevoked(token))) throw new SessionError(401, 'سجّل الدخول للمتابعة.');
+        }
         const participant = role === 'join' ? signedCookie(req, guestCookie) : null;
         if (role === 'join' && !participant) throw new SessionError(401, 'اسمح بملفات الارتباط ثم أعد فتح صفحة الانضمام.');
-        if (path === '/api/events') return subscribe(req, res, role, participant);
-        return json(res, 200, stateFor(participant));
+        if (path === '/api/events' && !hosted) return subscribe(req, res, role, participant);
+        return json(res, 200, await stateFor(participant));
       }
 
       if (method === 'POST' && path.startsWith('/api/')) {
         assertOrigin(req);
+        requireLive();
         if (path === '/api/login') {
           const input = await body(req);
-          const ip = req.socket.remoteAddress;
+          const ip = (hosted && req.headers['x-vercel-forwarded-for']) || req.socket.remoteAddress || 'unknown';
           const previous = loginAttempts.get(ip);
           const record = previous && previous.until > Date.now() ? previous : { count: 0, until: Date.now() + 60_000 };
-          if (record.count >= 10) throw new SessionError(429, 'محاولات كثيرة. أعد المحاولة بعد دقيقة.');
+          if (hosted ? !await hosted.loginAllowed(ip) : record.count >= 10) throw new SessionError(429, 'محاولات كثيرة. أعد المحاولة بعد دقيقة.');
           if (typeof input.password !== 'string' || !same(passwordDigest(input.password), adminDigest)) {
-            loginAttempts.set(ip, { ...record, count: record.count + 1 });
+            if (!hosted) loginAttempts.set(ip, { ...record, count: record.count + 1 });
             throw new SessionError(401, 'كلمة المرور غير صحيحة.');
           }
-          loginAttempts.delete(ip);
+          if (hosted) await hosted.clearAttempts(ip);
+          else loginAttempts.delete(ip);
           const token = (Date.now() + adminLifetime * 1000) + ':' + randomBytes(16).toString('hex') + ':' + sign('password', adminDigest);
           setCookie(req, res, adminCookie, token, adminLifetime);
-          return json(res, 200, stateFor());
+          return json(res, 200, await stateFor());
         }
         if (path === '/api/admin' || path === '/api/logout') {
           const token = admin(req);
-          if (!token) throw new SessionError(401, 'سجّل الدخول للمتابعة.');
+          if (!token || (hosted && await hosted.isRevoked(token))) throw new SessionError(401, 'سجّل الدخول للمتابعة.');
           if (path === '/api/logout') {
-            blockedAdminTokens.set(token, Number(token.split(':')[0]));
+            const expires = Number(token.split(':')[0]);
+            if (hosted) await hosted.revoke(token, Math.max(1, Math.ceil((expires - Date.now()) / 1000)));
+            else blockedAdminTokens.set(token, expires);
             setCookie(req, res, adminCookie, '', 0);
           } else {
-            session.command(await body(req));
+            const input = await body(req);
+            if (hosted) await hosted.mutate(model => model.command(input));
+            else session.command(input);
           }
-          broadcast();
-          return json(res, 200, stateFor());
+          if (!hosted) broadcast();
+          return json(res, 200, await stateFor());
         }
         if (path === '/api/vote') {
           const participant = signedCookie(req, guestCookie);
           if (!participant) throw new SessionError(401, 'افتح صفحة الانضمام مجدداً.');
-          const changed = session.vote(participant, await body(req));
-          if (changed) broadcast();
-          return json(res, 200, stateFor(participant));
+          const input = await body(req);
+          if (hosted) await hosted.mutate(model => model.vote(participant, input));
+          else if (session.vote(participant, input)) broadcast();
+          return json(res, 200, await stateFor(participant));
         }
       }
       return json(res, 404, { error: 'الصفحة غير موجودة.' });
@@ -306,7 +341,35 @@ export function createApp({ password, publicBaseUrl, dataFile, settings = defaul
   };
 }
 
-if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+const environmentSettings = () => ({
+  savings: Number(process.env.DEFAULT_SAVINGS_PERCENT ?? defaultSettings.savings),
+  weeks: Number(process.env.DEFAULT_WORKING_WEEKS ?? defaultSettings.weeks),
+});
+
+let vercelHandler;
+export default function handleVercel(req, res) {
+  if (!vercelHandler) {
+    const settings = environmentSettings();
+    const password = process.env.ADMIN_PASSWORD;
+    const hosted = createHostedStore({
+      url: process.env.UPSTASH_REDIS_REST_URL || process.env.KV_REST_API_URL,
+      token: process.env.UPSTASH_REDIS_REST_TOKEN || process.env.KV_REST_API_TOKEN,
+      secret: process.env.SESSION_COOKIE_SECRET,
+      namespace: process.env.SESSION_NAMESPACE || 'speach2:' + (process.env.VERCEL_ENV || 'production'),
+      settings,
+    });
+    const { server } = createApp({
+      password: password?.length >= 12 && password !== 'replace-with-a-strong-unique-passphrase' ? password : null,
+      publicBaseUrl: process.env.PUBLIC_BASE_URL,
+      hosted,
+      settings,
+    });
+    vercelHandler = server.listeners('request')[0];
+  }
+  return vercelHandler(req, res);
+}
+
+if (!process.env.VERCEL && process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const development = process.env.NODE_ENV !== 'production';
   const password = process.env.ADMIN_PASSWORD || (development ? randomBytes(14).toString('base64url') : '');
   if (!password || (!development && (password.length < 12 || password === 'replace-with-a-strong-unique-passphrase'))) {
@@ -317,10 +380,7 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
   }
   const port = Number(process.env.PORT ?? 3000);
   const host = process.env.HOST || '127.0.0.1';
-  const settings = {
-    savings: Number(process.env.DEFAULT_SAVINGS_PERCENT ?? defaultSettings.savings),
-    weeks: Number(process.env.DEFAULT_WORKING_WEEKS ?? defaultSettings.weeks),
-  };
+  const settings = environmentSettings();
   const app = createApp({
     password,
     publicBaseUrl: process.env.PUBLIC_BASE_URL,
